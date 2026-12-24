@@ -1,5 +1,5 @@
 name: Garmin MCP
-version: "1.1.0"
+version: "1.1.1"
 slug: garmin_mcp
 description: Lets Claude read your Garmin data. Only Claude's servers and your own Tailscale devices can reach it
 url: https://github.com/BenHCalvert/garmin_mcp

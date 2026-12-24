@@ -1,5 +1,6 @@
-# Pinned: 1.106.8 is the version whose header handling the security review checked.
-FROM tailscale/tailscale:v1.106.8 AS tailscale
+# Pinned: the header handling (ipn/ipnlocal/serve.go) is identical to 1.106.8, which the security review
+# checked but which has no published Linux image.
+FROM tailscale/tailscale:v1.106.6 AS tailscale
 
 FROM python:3.13-slim
 COPY --from=tailscale /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/
