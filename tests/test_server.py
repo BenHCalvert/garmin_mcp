@@ -22,6 +22,7 @@ def client(monkeypatch):
     """A mocked Garmin client injected in place of the real authenticated one."""
     fake = MagicMock(spec=server.Garmin)
     fake.garmin_connect_hrv_url = "/hrv-service/hrv"
+    del fake.get_hrv_data_range  # exercise the raw endpoint unless a test puts it back
     monkeypatch.setattr(server, "_get_client", lambda: fake)
     return fake
 

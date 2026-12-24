@@ -18,6 +18,8 @@ from garminconnect import (
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from remote_auth import add_routes, remote_settings
+
 # ── Logging ──────────────────────────────────────────────────────────────────
 logging.basicConfig(level=logging.WARNING)
 logging.getLogger("garminconnect").setLevel(logging.CRITICAL)
@@ -25,17 +27,23 @@ logger = logging.getLogger(__name__)
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 TOKEN_STORE = Path(os.getenv("GARMIN_TOKEN_STORE", Path.home() / ".garmin_tokens"))
-TODAY = date.today().isoformat()
 HRV_RANGE_CHUNK_DAYS = 28    # days per request to the HRV range endpoint
 MAX_HRV_RANGE_DAYS = 366
 MAX_SCHEDULE_RANGE_DAYS = 366
 
 # ── MCP Server ────────────────────────────────────────────────────────────────
+# MCP_PUBLIC_URL turns on sign-in, for when the server is reachable from the internet.
+_public_url = os.getenv("MCP_PUBLIC_URL")
+_auth_provider, _remote_options = remote_settings(_public_url) if _public_url else (None, {})
+
 mcp = FastMCP(
     "garmin_mcp",
     host=os.getenv("MCP_HOST", "127.0.0.1"),
     port=int(os.getenv("MCP_PORT", "8000")),
+    **_remote_options,
 )
+if _auth_provider:
+    add_routes(mcp, _auth_provider)
 
 # ── Auth helpers ──────────────────────────────────────────────────────────────
 
@@ -51,26 +59,28 @@ def _get_client() -> Garmin:
     email = os.environ.get("GARMIN_EMAIL")
     password = os.environ.get("GARMIN_PASSWORD")
 
-    if not email or not password:
+    token_dir = TOKEN_STORE / email if email else None
+    have_tokens = bool(token_dir and (token_dir / "garmin_tokens.json").exists())
+
+    if not email or not (password or have_tokens):
         raise ValueError(
             "GARMIN_EMAIL and GARMIN_PASSWORD environment variables must be set. "
             "Example: export GARMIN_EMAIL=you@example.com GARMIN_PASSWORD=secret"
         )
 
     client = Garmin(email, password, is_cn=False, prompt_mfa=_prompt_mfa)
-    token_dir = TOKEN_STORE / email
 
-    if (token_dir / "garmin_tokens.json").exists():
-        try:
-            client.login(str(token_dir))
-            _client = client
-            return client
-        except Exception:
-            logger.info("Saved tokens invalid, falling back to credential login…")
-
-    client.login()
-    token_dir.mkdir(parents=True, exist_ok=True)
-    client.client.dump(str(token_dir))
+    # Loads saved tokens if there are any, otherwise logs in and saves new ones.
+    # Passing the folder also makes garminconnect save tokens whenever it refreshes them.
+    try:
+        client.login(str(token_dir))
+    except Exception:
+        if not (have_tokens and password):
+            raise
+        logger.info("Saved tokens invalid, falling back to credential login…")
+        client.login()
+        client.client.dump(str(token_dir))
+        client.login(str(token_dir))
     _client = client
     return client
 
@@ -448,7 +458,7 @@ def _hrv_row(summary: dict[str, Any]) -> dict[str, Any]:
 def _fetch_hrv_summaries(client: Garmin, start: date, end: date) -> list[dict[str, Any]]:
     """Fetch raw hrvSummary dicts for [start, end].
 
-    garminconnect 0.3.3 only wraps the single-day endpoint, so we call the
+    garminconnect 0.3.3 only wrapped the single-day endpoint, so there we call the
     range endpoint (/hrv-service/hrv/daily/{start}/{end}, the one Garmin's web
     app uses and newer garminconnect releases wrap as get_hrv_data_range) in
     HRV_RANGE_CHUNK_DAYS windows. If the range call fails for a non-auth reason

@@ -1,0 +1,5 @@
+.git
+tests
+*.md
+.DS_Store
+__pycache__
