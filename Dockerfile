@@ -6,8 +6,8 @@ COPY --from=tailscale /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/lo
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates tzdata iproute2 util-linux \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --no-create-home --shell /usr/sbin/nologin web \
-    && useradd --system --no-create-home --shell /usr/sbin/nologin tail
+    && useradd --system --user-group --no-create-home --shell /usr/sbin/nologin web \
+    && useradd --system --user-group --no-create-home --shell /usr/sbin/nologin tail
 WORKDIR /app
 COPY requirements.lock .
 RUN pip install --no-cache-dir --require-hashes --only-binary :all: -r requirements.lock
