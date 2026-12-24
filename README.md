@@ -60,9 +60,9 @@ Add to your `claude_desktop_config.json` (macOS: `~/Library/Application Support/
 
 ## Run it on Home Assistant (for Claude on your phone)
 
-This repo is also a Home Assistant add-on. It adds a password sign-in and a public HTTPS address through Tailscale Funnel. See [DOCS.md](DOCS.md).
+This repo is also a Home Assistant add-on for one or two people. Only Claude's servers and your own Tailscale devices can reach it, and signing in only works from your Tailscale network. See [DOCS.md](DOCS.md).
 
-To host it elsewhere, set `MCP_TRANSPORT=streamable-http`, `MCP_PUBLIC_URL` (the HTTPS address, without `/mcp`) and `MCP_PASSWORD` (12+ characters). Setting `MCP_PUBLIC_URL` turns on sign-in. Never expose the server without it.
+Remote mode expects Tailscale Funnel in front: it trusts the headers Tailscale sets and refuses everything else, so it won't work behind another proxy.
 
 ## Available Tools
 

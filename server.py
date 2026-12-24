@@ -8,6 +8,7 @@ import sys
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Literal, Optional
+from urllib.parse import urlparse
 
 from garminconnect import (
     Garmin,
@@ -15,10 +16,11 @@ from garminconnect import (
     GarminConnectConnectionError,
     GarminConnectTooManyRequestsError,
 )
+from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from remote_auth import add_routes, remote_settings
+from remote_auth import Gate, add_routes, remote_settings
 
 # ── Logging ──────────────────────────────────────────────────────────────────
 logging.basicConfig(level=logging.WARNING)
@@ -47,22 +49,34 @@ if _auth_provider:
 
 # ── Auth helpers ──────────────────────────────────────────────────────────────
 
-_client: Garmin | None = None
+_clients: dict[str, Garmin] = {}
 
 
 def _get_client() -> Garmin:
-    """Return an authenticated Garmin client, reusing saved tokens when possible."""
-    global _client
-    if _client is not None:
-        return _client
+    """Return the Garmin client for whoever is asking.
 
-    email = os.environ.get("GARMIN_EMAIL")
-    password = os.environ.get("GARMIN_PASSWORD")
+    With remote sign-in on, that's the person the access token belongs to, and
+    never anyone else: no token means no client.
+    """
+    if _auth_provider:
+        token = get_access_token()
+        if not token or not token.subject:
+            raise PermissionError("Not signed in")
+        return _login(token.subject, None)
+    return _login(os.environ.get("GARMIN_EMAIL"), os.environ.get("GARMIN_PASSWORD"))
+
+
+def _login(email: str | None, password: str | None) -> Garmin:
+    """Return an authenticated client for one account, reusing saved tokens when possible."""
+    if email and email in _clients:
+        return _clients[email]
 
     token_dir = TOKEN_STORE / email if email else None
     have_tokens = bool(token_dir and (token_dir / "garmin_tokens.json").exists())
 
     if not email or not (password or have_tokens):
+        if _auth_provider:
+            raise ValueError("Garmin isn't signed in for this person. Check the add-on's log and restart it.")
         raise ValueError(
             "GARMIN_EMAIL and GARMIN_PASSWORD environment variables must be set. "
             "Example: export GARMIN_EMAIL=you@example.com GARMIN_PASSWORD=secret"
@@ -81,7 +95,7 @@ def _get_client() -> Garmin:
         client.login()
         client.client.dump(str(token_dir))
         client.login(str(token_dir))
-    _client = client
+    _clients[email] = client
     return client
 
 
@@ -152,7 +166,7 @@ class ActivitiesInput(BaseModel):
 
 class ActivityIdInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    activity_id: str = Field(description="Garmin activity ID (numeric string).")
+    activity_id: str = Field(pattern=r"^[0-9]{1,20}$", description="Garmin activity ID (numeric string).")
 
 
 class ProgressInput(BaseModel):
@@ -1268,4 +1282,19 @@ async def garmin_get_user_profile() -> str:
 
 if __name__ == "__main__":
     transport = os.getenv("MCP_TRANSPORT", "stdio")
-    mcp.run(transport=transport)
+    if _auth_provider:
+        import uvicorn
+
+        if mcp.settings.host not in ("127.0.0.1", "::1"):
+            raise SystemExit("With MCP_PUBLIC_URL set, listen on 127.0.0.1 only and let Tailscale do the rest.")
+        uvicorn.run(
+            Gate(mcp.streamable_http_app(), urlparse(_public_url).netloc),
+            host=mcp.settings.host,
+            port=mcp.settings.port,
+            proxy_headers=False,
+            server_header=False,
+            limit_concurrency=50,
+            timeout_keep_alive=5,
+        )
+    else:
+        mcp.run(transport=transport)

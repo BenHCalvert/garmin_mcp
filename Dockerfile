@@ -1,11 +1,17 @@
-FROM tailscale/tailscale:stable AS tailscale
+# Pinned: 1.106.8 is the version whose header handling the security review checked.
+FROM tailscale/tailscale:v1.106.8 AS tailscale
 
 FROM python:3.13-slim
 COPY --from=tailscale /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata && rm -rf /var/lib/apt/lists/*
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata iproute2 util-linux \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --no-create-home --shell /usr/sbin/nologin web \
+    && useradd --system --no-create-home --shell /usr/sbin/nologin tail
 WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements.lock .
+RUN pip install --no-cache-dir --require-hashes --only-binary :all: -r requirements.lock
 COPY server.py remote_auth.py addon_run.py ./
-ENV PYTHONUNBUFFERED=1
+RUN python -m compileall -q /app && chmod -R a+rX,go-w /app
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 CMD ["python", "addon_run.py"]

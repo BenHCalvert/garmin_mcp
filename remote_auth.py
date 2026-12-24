@@ -1,13 +1,18 @@
-"""Single-user OAuth sign-in for running the Garmin MCP server on the public internet.
+"""Sign-in and network gate for running the Garmin MCP server behind Tailscale Funnel.
 
-Claude registers itself, sends the owner to a password page on this server, and
-then holds short-lived access tokens that it refreshes by itself. Only token
-hashes are written to disk.
+Funnel is a public address, so `Gate` turns away everything except:
+  - Claude's servers (and Google's, if Gemini is turned on), and only on the few paths they need
+  - devices on the owner's tailnet, the only place the sign-in page works from
+
+Behind it, each person has a password tied to their own Garmin account. Claude
+holds short-lived access tokens that it refreshes by itself. Only token hashes
+are written to disk.
 """
 
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import os
 import secrets
@@ -32,6 +37,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 SCOPE = "garmin"
 MIN_PASSWORD_LENGTH = 12
@@ -44,6 +50,28 @@ MAX_CLIENTS = 100
 MAX_PENDING = 100
 MAX_FAILURES = 5            # wrong passwords allowed per window, across everyone
 FAILURE_WINDOW = 10 * 60
+MAX_BODY = 1024 * 1024
+# Addresses Claude's connectors call from: https://platform.claude.com/docs/en/api/ip-addresses
+CLAUDE_NETWORKS = [
+    ipaddress.ip_network(n)
+    for n in os.getenv("MCP_CLAUDE_NETWORKS", "160.79.104.0/21,153.61.216.0/21").split(",")
+]
+# Off unless MCP_ALLOW_GEMINI=1. Ranges: https://developers.google.com/connected-apps/mcp/server-optimization
+GEMINI_NETWORKS = [
+    ipaddress.ip_network(n)
+    for n in ("108.177.64.0/20", "142.250.88.0/22", "172.217.80.0/20", "192.178.20.0/22", "192.179.0.0/20",
+              "74.125.232.0/24", "136.121.40.0/21")
+]
+GEMINI_CALLBACK = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-"
+CLAUDE_PATHS = {
+    "/mcp",
+    "/register",
+    "/token",
+    "/revoke",
+    "/.well-known/oauth-authorization-server",
+    "/.well-known/oauth-protected-resource/mcp",
+}
+SIGN_IN_PATHS = {"/authorize", "/login"}
 HOSTED_CALLBACKS = {
     "https://claude.ai/api/mcp/auth_callback",
     "https://claude.com/api/mcp/auth_callback",
@@ -54,19 +82,102 @@ def _hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def hash_password(password: str, salt: str) -> str:
+    return hashlib.scrypt(password.encode(), salt=salt.encode(), n=2**14, r=8, p=1).hex()
+
+
+def gemini_allowed() -> bool:
+    return os.getenv("MCP_ALLOW_GEMINI") == "1"
+
+
+class Gate:
+    """Outermost layer: decides from Tailscale's own headers who may talk to the app at all.
+
+    Tailscale strips these headers from incoming requests and sets them itself, and the
+    app only listens on loopback, so a caller can't choose their values. Anything that
+    doesn't clearly match a rule is refused.
+    """
+
+    def __init__(self, app: ASGIApp, host: str):
+        self.app = app
+        self.host = host.lower()
+        self.networks = CLAUDE_NETWORKS + (GEMINI_NETWORKS if gemini_allowed() else [])
+
+    def _verdict(self, scope: Scope) -> str | None:
+        """Return None to let the request in, or the reason it's refused."""
+        values: dict[str, list[str]] = {}
+        for key, value in scope["headers"]:
+            values.setdefault(key.decode("latin-1").lower().replace("_", "-"), []).append(value.decode("latin-1"))
+        single = ("host", "x-forwarded-for", "tailscale-funnel-request", "tailscale-user-login")
+        if any(len(values.get(name, [])) > 1 for name in single):
+            return "duplicate header"
+        if values.get("host", [""])[0].lower() not in (self.host, f"{self.host}:443"):
+            return "wrong host"
+        public = "tailscale-funnel-request" in values
+        member = bool(values.get("tailscale-user-login", [""])[0])
+        path = scope["path"]
+        if public and not member:
+            try:
+                source = ipaddress.ip_address(values["x-forwarded-for"][0])
+            except (KeyError, ValueError):
+                return "no source address"
+            if path in CLAUDE_PATHS and any(source in network for network in self.networks):
+                return None
+            return "sign-in off tailnet" if path in SIGN_IN_PATHS else "public address"
+        if member and not public:
+            return None if path in CLAUDE_PATHS | SIGN_IN_PATHS else "unknown path"
+        return "not from tailscale"
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "lifespan":
+            return await self.app(scope, receive, send)
+        if scope["type"] != "http":
+            return await send({"type": "websocket.close", "code": 1008})
+        reason = self._verdict(scope)
+        if reason == "sign-in off tailnet":
+            page = _page("<p>Turn on Tailscale on this device, then go back to Claude and try again.</p>", 403)
+            return await page(scope, receive, send)
+        if reason:
+            return await PlainTextResponse("Forbidden", 403)(scope, receive, send)
+
+        # Read the body here so an oversized one never reaches the app.
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body += message.get("body", b"")
+            if len(body) > MAX_BODY:
+                return await PlainTextResponse("Too large", 413)(scope, receive, send)
+            if not message.get("more_body"):
+                break
+        sent = False
+
+        async def replay() -> Message:
+            nonlocal sent
+            if sent:
+                return await receive()
+            sent = True
+            return {"type": "http.request", "body": bytes(body), "more_body": False}
+
+        await self.app(scope, replay, send)
+
+
 def _redirect_allowed(uri: str) -> bool:
     if uri in HOSTED_CALLBACKS:
         return True
+    if gemini_allowed() and uri.startswith(GEMINI_CALLBACK) and "/" not in uri[len(GEMINI_CALLBACK):]:
+        return True
     # Claude Code signs in through a loopback address on a random port.
     parsed = urlparse(uri)
-    return parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1")
+    return parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1") and "@" not in parsed.netloc
 
 
-class SingleUserProvider(OAuthAuthorizationServerProvider[AuthorizationCode, RefreshToken, AccessToken]):
-    def __init__(self, public_url: str, password: str, state_file: Path):
+class HouseholdProvider(OAuthAuthorizationServerProvider[AuthorizationCode, RefreshToken, AccessToken]):
+    def __init__(self, public_url: str, users: dict[str, dict[str, str]], state_file: Path):
         self.public_url = public_url
         self.resource = f"{public_url}/mcp"
-        self._password = password
+        self._users = users  # Garmin email -> {"salt", "hash"} of that person's connector password
         self._state_file = state_file
         self._pending: dict[str, tuple[float, str, AuthorizationParams]] = {}
         self._codes: dict[str, AuthorizationCode] = {}
@@ -81,14 +192,16 @@ class SingleUserProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         if not self._state_file.exists():
             return
         state = json.loads(self._state_file.read_text())
-        # Changing the password signs every client out.
-        if not hmac.compare_digest(state.get("password_check", ""), self._password_check(state.get("salt", ""))):
-            return
+        # Changing or removing someone's password signs them out, and only them.
+        valid = {
+            email for email, user in self._users.items()
+            if hmac.compare_digest(state.get("users", {}).get(email, ""), user["hash"])
+        }
         self._clients = {k: OAuthClientInformationFull.model_validate(v) for k, v in state["clients"].items()}
-        self._tokens = state["tokens"]
-
-    def _password_check(self, salt: str) -> str:
-        return hashlib.scrypt(self._password.encode(), salt=salt.encode(), n=2**14, r=8, p=1).hex()
+        self._tokens = {
+            kind: {k: v for k, v in records.items() if v["user"] in valid}
+            for kind, records in state["tokens"].items()
+        }
 
     def _save(self) -> None:
         now = time.time()
@@ -97,12 +210,8 @@ class SingleUserProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
                 del kind[key]
         # Clients are only kept once somebody has signed in with them.
         used = {v["client_id"] for v in self._tokens["refresh"].values()}
-        if not hasattr(self, "_salt"):
-            self._salt = secrets.token_hex(16)
-            self._check = self._password_check(self._salt)
         state = {
-            "salt": self._salt,
-            "password_check": self._check,
+            "users": {email: user["hash"] for email, user in self._users.items()},
             "clients": {k: v.model_dump(mode="json") for k, v in self._clients.items() if k in used},
             "tokens": self._tokens,
         }
@@ -120,7 +229,7 @@ class SingleUserProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         uris = [str(u) for u in client_info.redirect_uris or []]
         if not uris or not all(_redirect_allowed(u) for u in uris):
-            raise RegistrationError("invalid_redirect_uri", "Only Claude may connect to this server")
+            raise RegistrationError("invalid_redirect_uri", "That app may not connect to this server")
         used = {v["client_id"] for v in self._tokens["refresh"].values()}
         unused = [k for k in self._clients if k not in used]
         if len(unused) >= MAX_CLIENTS:
@@ -158,7 +267,12 @@ class SingleUserProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         self._failures = [t for t in self._failures if t > now - FAILURE_WINDOW]
         if len(self._failures) >= MAX_FAILURES:
             return self._form(request_id, params, "Too many wrong passwords. Wait 10 minutes and try again.", 429)
-        if not hmac.compare_digest(password.encode(), self._password.encode()):
+        password = password[:1024]
+        user = None
+        for email, stored in self._users.items():
+            if hmac.compare_digest(hash_password(password, stored["salt"]), stored["hash"]):
+                user = email
+        if user is None:
             self._failures.append(now)
             return self._form(request_id, params, "That password is wrong.", 401)
 
@@ -174,6 +288,7 @@ class SingleUserProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
             redirect_uri=params.redirect_uri,
             redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
             resource=self.resource,
+            subject=user,
         )
         target = construct_redirect_uri(str(params.redirect_uri), code=code, state=params.state)
         return RedirectResponse(target, status_code=302, headers={"Cache-Control": "no-store"})
@@ -182,7 +297,8 @@ class SingleUserProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         host = html.escape(urlparse(str(params.redirect_uri)).hostname or "")
         note = f'<p class="error" role="alert">{html.escape(error)}</p>' if error else ""
         return _page(
-            f"<p>This lets <strong>{host}</strong> read your Garmin data and manage your workouts.</p>{note}"
+            f"<p>This lets <strong>{host}</strong> read your Garmin data and manage your workouts. "
+            f"Only continue if you just pressed Connect yourself, and use your own password.</p>{note}"
             '<form method="post" action="/login">'
             f'<input type="hidden" name="request" value="{html.escape(request_id)}">'
             '<label for="password">Connector password</label>'
@@ -193,9 +309,9 @@ class SingleUserProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
 
     # ── Tokens ────────────────────────────────────────────────────────────────
 
-    def _issue(self, client_id: str, scopes: list[str]) -> OAuthToken:
+    def _issue(self, client_id: str, user: str, scopes: list[str]) -> OAuthToken:
         access, refresh, now = secrets.token_urlsafe(32), secrets.token_urlsafe(32), int(time.time())
-        record = {"client_id": client_id, "scopes": scopes}
+        record = {"client_id": client_id, "user": user, "scopes": scopes}
         self._tokens["access"][_hash(access)] = {**record, "expires_at": now + ACCESS_TTL}
         self._tokens["refresh"][_hash(refresh)] = {**record, "expires_at": now + REFRESH_TTL}
         self._save()
@@ -222,13 +338,26 @@ class SingleUserProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
     ) -> OAuthToken:
         if self._codes.pop(authorization_code.code, None) is None:
             raise TokenError("invalid_grant", "Code already used")
-        return self._issue(client.client_id, authorization_code.scopes)
+        if authorization_code.subject not in self._users:
+            raise TokenError("invalid_grant", "Unknown person")
+        return self._issue(client.client_id, authorization_code.subject, authorization_code.scopes)
 
     async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str) -> RefreshToken | None:
         record = self._lookup("refresh", refresh_token)
         if not record or record["client_id"] != client.client_id:
             return None
-        return RefreshToken(token=refresh_token, resource=self.resource, **record)
+        if record.get("rotated_at", time.time()) < time.time() - REFRESH_GRACE:
+            # A replaced token turning up later may be stolen, so sign that connection out.
+            self._revoke(record["client_id"])
+            return None
+        return RefreshToken(
+            token=refresh_token,
+            client_id=record["client_id"],
+            scopes=record["scopes"],
+            expires_at=record["expires_at"],
+            resource=self.resource,
+            subject=record["user"],
+        )
 
     async def exchange_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: RefreshToken, scopes: list[str]
@@ -237,16 +366,28 @@ class SingleUserProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         if record is None:
             raise TokenError("invalid_grant", "Refresh token no longer valid")
         # A dropped reply shouldn't sign Claude out, so the old token lingers briefly.
-        record["expires_at"] = min(record["expires_at"], int(time.time()) + REFRESH_GRACE)
-        return self._issue(client.client_id, scopes or refresh_token.scopes)
+        record.setdefault("rotated_at", int(time.time()))
+        return self._issue(client.client_id, record["user"], scopes or refresh_token.scopes)
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         record = self._lookup("access", token)
-        return AccessToken(token=token, resource=self.resource, **record) if record else None
+        if not record:
+            return None
+        return AccessToken(
+            token=token,
+            client_id=record["client_id"],
+            scopes=record["scopes"],
+            expires_at=record["expires_at"],
+            resource=self.resource,
+            subject=record["user"],
+        )
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
+        self._revoke(token.client_id)
+
+    def _revoke(self, client_id: str) -> None:
         for kind in self._tokens.values():
-            for key in [k for k, v in kind.items() if v["client_id"] == token.client_id]:
+            for key in [k for k, v in kind.items() if v["client_id"] == client_id]:
                 del kind[key]
         self._save()
 
@@ -270,15 +411,29 @@ def _page(body: str, status: int = 200) -> HTMLResponse:
     )
 
 
-def remote_settings(public_url: str) -> tuple[SingleUserProvider, dict[str, Any]]:
+def load_users() -> dict[str, dict[str, str]]:
+    """Read who may sign in: MCP_USERS (hashed, from the add-on) or one GARMIN_EMAIL + MCP_PASSWORD."""
+    if os.getenv("MCP_USERS"):
+        users = json.loads(os.environ["MCP_USERS"])
+    else:
+        email, password = os.getenv("GARMIN_EMAIL", ""), os.getenv("MCP_PASSWORD", "")
+        if not email or len(password) < MIN_PASSWORD_LENGTH:
+            raise SystemExit(
+                f"Set GARMIN_EMAIL and an MCP_PASSWORD of {MIN_PASSWORD_LENGTH}+ characters when MCP_PUBLIC_URL is set."
+            )
+        users = {email: {"salt": email, "hash": hash_password(password, email)}}
+    if not users or not all(u.get("salt") and u.get("hash") for u in users.values()):
+        raise SystemExit("MCP_USERS is empty or incomplete.")
+    return users
+
+
+def remote_settings(public_url: str) -> tuple[HouseholdProvider, dict[str, Any]]:
     """Build the sign-in provider and the FastMCP arguments that go with it."""
     public_url = public_url.rstrip("/")
     host = urlparse(public_url).netloc
-    password = os.getenv("MCP_PASSWORD", "")
-    if len(password) < MIN_PASSWORD_LENGTH:
-        raise SystemExit(f"MCP_PASSWORD must be at least {MIN_PASSWORD_LENGTH} characters when MCP_PUBLIC_URL is set.")
+    users = load_users()
     state_file = Path(os.getenv("MCP_AUTH_STATE", Path.home() / ".garmin_mcp_auth.json"))
-    provider = SingleUserProvider(public_url, password, state_file)
+    provider = HouseholdProvider(public_url, users, state_file)
     return provider, {
         "auth_server_provider": provider,
         "auth": AuthSettings(
@@ -299,9 +454,5 @@ def remote_settings(public_url: str) -> tuple[SingleUserProvider, dict[str, Any]
     }
 
 
-def add_routes(mcp: Any, provider: SingleUserProvider) -> None:
+def add_routes(mcp: Any, provider: HouseholdProvider) -> None:
     mcp.custom_route("/login", methods=["GET", "POST"])(provider.login_page)
-
-    @mcp.custom_route("/health", methods=["GET"])
-    async def health(_: Request) -> Response:
-        return PlainTextResponse("ok")

@@ -1,13 +1,20 @@
 name: Garmin MCP
-version: "1.0.0"
+version: "1.1.0"
 slug: garmin_mcp
-description: Lets Claude read your Garmin data, over a private sign-in on a Tailscale address
+description: Lets Claude read your Garmin data. Only Claude's servers and your own Tailscale devices can reach it
 url: https://github.com/BenHCalvert/garmin_mcp
 arch:
   - aarch64
   - amd64
 startup: application
 boot: auto
+# No access to Home Assistant, its files, the host network or any device.
+hassio_api: false
+homeassistant_api: false
+host_network: false
+# Used once at startup, by a script nothing can talk to, to block this add-on from your home network.
+privileged:
+  - NET_ADMIN
 options:
   garmin_email: null
   mcp_password: null
@@ -16,3 +23,8 @@ schema:
   garmin_password: password?
   mcp_password: password
   garmin_tokens: password?
+  second_garmin_email: str?
+  second_garmin_password: password?
+  second_mcp_password: password?
+  second_garmin_tokens: password?
+  allow_gemini: bool?

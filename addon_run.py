@@ -1,134 +1,273 @@
-"""Home Assistant add-on entry point: Tailscale Funnel in front of the Garmin MCP server."""
+"""Home Assistant add-on entry point: Tailscale Funnel in front of the Garmin MCP server.
+
+This script is the only thing that runs as root, and nothing on the network talks to
+it. It fences the container off from the home network, then starts the two
+network-facing processes as separate users with no privileges:
+  tail - Tailscale
+  web  - the Garmin MCP server
+"""
 
 import hashlib
+import ipaddress
 import json
 import os
+import pwd
+import secrets
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+from remote_auth import MIN_PASSWORD_LENGTH, hash_password
+
 DATA = Path(os.getenv("ADDON_DATA", "/data"))
+RUN = Path(os.getenv("ADDON_RUN", "/run/garmin"))
 APP = Path(__file__).resolve().parent
-SOCKET = os.getenv("TAILSCALE_SOCKET", "/tmp/tailscaled.sock")
+SOCKET = RUN / "tailscaled.sock"
 PORT = os.getenv("MCP_PORT", "8000")
 HOSTNAME = "garmin-mcp"
+HOME_ASSISTANT_DNS = "172.30.32.3"
+PRIVATE_NETWORKS = {
+    "-4": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "224.0.0.0/4"],
+    "-6": ["::/0"],
+}
 
 
 def log(message: str) -> None:
     print(f"[garmin] {message}", flush=True)
 
 
-def tailscale(*args: str) -> list[str]:
-    return ["tailscale", f"--socket={SOCKET}", *args]
+def stop(message: str) -> None:
+    sys.exit(f"[garmin] {message}")
 
 
-def save_pasted_tokens(options: dict, token_store: Path) -> None:
+def as_user(user: str) -> list[str]:
+    """Command prefix that drops root, every capability, and any way to get them back."""
+    return ["setpriv", f"--reuid={user}", f"--regid={user}", "--clear-groups", "--no-new-privs",
+            "--inh-caps=-all", "--bounding-set=-all", "--"]
+
+
+def base_env() -> dict[str, str]:
+    """A clean environment. The add-on's own Home Assistant token must not be passed on."""
+    return {k: v for k, v in os.environ.items() if k in ("PATH", "TZ", "LANG", "SSL_CERT_FILE")}
+
+
+def owned_dir(path: Path, user: str) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    account = pwd.getpwnam(user)
+    for item in (path, *path.rglob("*")):
+        os.chown(item, account.pw_uid, account.pw_gid, follow_symlinks=False)
+    path.chmod(0o700)
+    return path
+
+
+# ── Network fence ─────────────────────────────────────────────────────────────
+
+def ip(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(["ip", *args], check=check, capture_output=True, text=True)
+
+
+def fence_network() -> None:
+    """Block this container from reaching anything private: the Pi, Home Assistant, cameras, the router.
+
+    Only the internet and Home Assistant's DNS server stay reachable. The default
+    route keeps working because its gateway was resolved before the block went in.
+    """
+    for family, private in PRIVATE_NETWORKS.items():
+        routes = json.loads(ip(family, "-j", "route", "show").stdout or "[]")
+        if family == "-6" and not routes:
+            continue
+        dns = ipaddress.ip_address(HOME_ASSISTANT_DNS)
+        connected = [ipaddress.ip_network(r["dst"]) for r in routes
+                     if r["dst"] != "default" and r.get("type", "unicast") == "unicast"]
+        for network in connected:
+            if family == "-4" and dns in network:
+                device = next(r["dev"] for r in routes if r["dst"] == str(network))
+                ip("-4", "route", "replace", f"{dns}/32", "dev", device)
+            # Two halves are more specific than the connected route, so they win.
+            if network.num_addresses > 1:
+                private = private + [str(half) for half in network.subnets()]
+            elif network.network_address != dns:
+                ip(family, "route", "del", str(network))
+        for network in private:
+            ip(family, "route", "replace", "unreachable", network, "metric", "1")
+
+    gateway = next((r["gateway"] for r in json.loads(ip("-4", "-j", "route", "show", "default").stdout)), None)
+    for target in filter(None, (gateway, "192.168.0.1", "192.168.1.1", "10.0.0.1", "172.30.32.1", "172.30.32.2")):
+        if ip("route", "get", target, check=False).returncode == 0:
+            stop(f"Couldn't block access to {target}, so I'm not starting.")
+    for target in ("2606:4700:4700::1111", "fd0c:ac1e:2100::1", "fe80::1"):
+        if ip("-6", "route", "get", target, check=False).returncode == 0:
+            stop("Couldn't block IPv6, so I'm not starting.")
+    if ip("route", "get", "1.1.1.1", check=False).returncode != 0:
+        stop("No route to the internet.")
+
+
+# ── People ────────────────────────────────────────────────────────────────────
+
+def read_people(options: dict) -> list[dict]:
+    people = []
+    for prefix in ("", "second_"):
+        person = {key: (options.get(prefix + key) or "").strip()
+                  for key in ("garmin_email", "garmin_password", "mcp_password", "garmin_tokens")}
+        if prefix and not any(person.values()):
+            continue
+        for key in ("garmin_email", "mcp_password"):
+            if not person[key]:
+                stop(f"Fill in {prefix}{key} on the Configuration tab, then start again.")
+        if len(person["mcp_password"]) < MIN_PASSWORD_LENGTH:
+            stop(f"{prefix}mcp_password must be at least {MIN_PASSWORD_LENGTH} characters.")
+        if person["mcp_password"] == person["garmin_password"]:
+            stop(f"{prefix}mcp_password must be different from the Garmin password.")
+        person["garmin_email"] = person["garmin_email"].lower()
+        if "/" in person["garmin_email"] or person["garmin_email"].startswith("."):
+            stop(f"{prefix}garmin_email isn't an email address.")
+        people.append(person)
+    if len({p["garmin_email"] for p in people}) < len(people):
+        stop("Both people have the same Garmin email.")
+    if len({p["mcp_password"] for p in people}) < len(people):
+        stop("Each person needs a different mcp_password. It's how the server tells you apart.")
+    return people
+
+
+def hashed_users(people: list[dict]) -> dict[str, dict[str, str]]:
+    """The web process only ever sees password hashes."""
+    salt_file = DATA / "password_salt"
+    if not salt_file.exists():
+        salt_file.touch(0o600)
+        salt_file.write_text(secrets.token_hex(16))
+    salt = salt_file.read_text()
+    return {p["garmin_email"]: {"salt": salt, "hash": hash_password(p["mcp_password"], salt)} for p in people}
+
+
+def save_pasted_tokens(person: dict, web_dir: Path) -> None:
     """Write pasted Garmin tokens once, so a restart never overwrites refreshed ones."""
-    pasted = (options.get("garmin_tokens") or "").strip()
+    pasted = person["garmin_tokens"]
     if not pasted:
         return
-    marker = DATA / "pasted_tokens.sha256"
     digest = hashlib.sha256(pasted.encode()).hexdigest()
+    marker = DATA / f"pasted_{hashlib.sha256(person['garmin_email'].encode()).hexdigest()[:16]}"
     if marker.exists() and marker.read_text() == digest:
         return
     try:
         json.loads(pasted)
     except ValueError:
-        log("garmin_tokens isn't valid JSON, so I ignored it. Paste the whole garmin_tokens.json file.")
+        log(f"The Garmin tokens for {person['garmin_email']} aren't valid JSON. Paste the whole garmin_tokens.json file.")
         return
-    folder = token_store / options["garmin_email"]
+    folder = web_dir / "garmin_tokens" / person["garmin_email"]
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / "garmin_tokens.json"
+    target.unlink(missing_ok=True)
+    target.touch(0o600)
     target.write_text(pasted)
-    target.chmod(0o600)
     marker.write_text(digest)
-    log("Saved the pasted Garmin tokens.")
+    log(f"Saved the pasted Garmin tokens for {person['garmin_email']}.")
+
+
+def garmin_sign_in(person: dict, env: dict[str, str]) -> None:
+    """Sign in once, in a short-lived process. The long-running server gets tokens, never the password."""
+    script = "import os, server; server._login(os.environ['GARMIN_EMAIL'], os.environ.get('GARMIN_PASSWORD') or None)"
+    email = person["garmin_email"]
+    try:
+        result = subprocess.run(
+            [*as_user("web"), sys.executable, "-c", script],
+            env={**env, "GARMIN_EMAIL": email, "GARMIN_PASSWORD": person["garmin_password"]},
+            cwd=APP, timeout=120, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        lines = result.stdout.strip().splitlines()
+        if result.returncode == 0:
+            log(f"Garmin sign-in worked for {email}.")
+        else:
+            log(f"Garmin sign-in failed for {email}: {lines[-1] if lines else 'no details'}. "
+                "See 'If Garmin sign-in fails' in the docs.")
+    except subprocess.TimeoutExpired:
+        log(f"Garmin sign-in timed out for {email}. See 'If Garmin sign-in fails' in the docs.")
+
+
+# ── Tailscale ─────────────────────────────────────────────────────────────────
+
+def tailscale(*args: str) -> list[str]:
+    return [*as_user("tail"), "tailscale", f"--socket={SOCKET}", *args]
 
 
 def wait_for_socket(daemon: subprocess.Popen) -> None:
     for _ in range(60):
-        if Path(SOCKET).exists():
+        if SOCKET.exists():
             return
         if daemon.poll() is not None:
             break
         time.sleep(0.5)
-    sys.exit("[garmin] Tailscale didn't start.")
+    stop("Tailscale didn't start.")
 
 
 def main() -> None:
-    options = json.loads((DATA / "options.json").read_text())
-    for key in ("garmin_email", "mcp_password"):
-        if not options.get(key):
-            sys.exit(f"[garmin] Fill in {key} on the Configuration tab, then start again.")
-    if len(options["mcp_password"]) < 12:
-        sys.exit("[garmin] mcp_password must be at least 12 characters.")
+    os.umask(0o077)
+    options_file = DATA / "options.json"
+    options = json.loads(options_file.read_text())
+    people = read_people(options)
+    options_file.chmod(0o600)
+    DATA.chmod(0o711)  # the two users can pass through to their own folder, not list or read the rest
+    try:
+        fence_network()
+    except subprocess.CalledProcessError as e:
+        stop(f"Couldn't block this add-on from your home network, so I'm not starting: {e.stderr.strip()}")
+    log("Blocked this add-on from reaching your home network.")
 
-    token_store = DATA / "garmin_tokens"
-    save_pasted_tokens(options, token_store)
-    env = {
-        **os.environ,
-        "GARMIN_EMAIL": options["garmin_email"],
-        "GARMIN_PASSWORD": options.get("garmin_password") or "",
-        "GARMIN_TOKEN_STORE": str(token_store),
-        "PYTHONPATH": str(APP),
-    }
+    tail_dir, web_dir = owned_dir(DATA / "tailscale", "tail"), DATA / "web"
+    owned_dir(RUN, "tail")
+    for person in people:
+        save_pasted_tokens(person, web_dir)
+    owned_dir(web_dir, "web")
+    env = {**base_env(), "HOME": str(web_dir), "GARMIN_TOKEN_STORE": str(web_dir / "garmin_tokens")}
+    tail_env = {**base_env(), "HOME": str(tail_dir)}
 
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     children: list[subprocess.Popen] = []
     try:
-        state_dir = DATA / "tailscale"
-        state_dir.mkdir(parents=True, exist_ok=True)
-        Path(SOCKET).unlink(missing_ok=True)
+        SOCKET.unlink(missing_ok=True)
         daemon = subprocess.Popen(
-            ["tailscaled", "--tun=userspace-networking", f"--statedir={state_dir}", f"--socket={SOCKET}"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            [*as_user("tail"), "tailscaled", "--tun=userspace-networking", f"--statedir={tail_dir}",
+             f"--socket={SOCKET}", "--no-logs-no-support"],
+            env=tail_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         children.append(daemon)
         wait_for_socket(daemon)
 
         log("Connecting to Tailscale. On first start, open the login link that appears below.")
-        subprocess.run(tailscale("up", "--reset", f"--hostname={HOSTNAME}"), check=True)
-        status = json.loads(subprocess.run(tailscale("status", "--json"), check=True, capture_output=True).stdout)
-        public_url = "https://" + status["Self"]["DNSName"].rstrip(".")
+        subprocess.run(tailscale("up", "--reset", f"--hostname={HOSTNAME}"), env=tail_env, check=True)
+        status = subprocess.run(tailscale("status", "--json"), env=tail_env, check=True, capture_output=True)
+        public_url = "https://" + json.loads(status.stdout)["Self"]["DNSName"].rstrip(".")
 
         log("Signing in to Garmin...")
-        check = [sys.executable, "-c", "import server; server._get_client(); print('[garmin] Garmin sign-in worked.')"]
-        try:
-            result = subprocess.run(check, env=env, cwd=APP, timeout=120, stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            output = result.stdout.strip().splitlines()
-            log("Garmin sign-in worked." if result.returncode == 0 else
-                f"Garmin sign-in failed: {output[-1] if output else 'no details'}. See 'If Garmin sign-in fails' in the docs.")
-        except subprocess.TimeoutExpired:
-            log("Garmin sign-in timed out. See 'If Garmin sign-in fails' in the docs.")
+        for person in people:
+            garmin_sign_in(person, env)
 
         server = subprocess.Popen(
-            [sys.executable, str(APP / "server.py")],
+            [*as_user("web"), sys.executable, str(APP / "server.py")],
             env={
                 **env,
                 "MCP_TRANSPORT": "streamable-http",
                 "MCP_HOST": "127.0.0.1",
                 "MCP_PORT": PORT,
                 "MCP_PUBLIC_URL": public_url,
-                "MCP_PASSWORD": options["mcp_password"],
-                "MCP_AUTH_STATE": str(DATA / "auth.json"),
+                "MCP_USERS": json.dumps(hashed_users(people)),
+                "MCP_AUTH_STATE": str(web_dir / "auth.json"),
+                "MCP_ALLOW_GEMINI": "1" if options.get("allow_gemini") else "0",
             },
             cwd=APP,
         )
         children.append(server)
 
-        log("Opening the public address. If Tailscale asks you to turn on Funnel, open its link below.")
-        subprocess.run(tailscale("funnel", "--bg", "--yes", f"http://127.0.0.1:{PORT}"), check=True)
+        log("Opening the address for Claude. If Tailscale asks you to turn on Funnel, open its link below.")
+        subprocess.run(tailscale("funnel", "--bg", "--yes", f"http://127.0.0.1:{PORT}"), env=tail_env, check=True)
         log(f"Ready. Add this URL to Claude: {public_url}/mcp")
 
         while all(child.poll() is None for child in children):
             time.sleep(2)
-        sys.exit("[garmin] A process stopped, so the add-on is stopping too.")
+        stop("A process stopped, so the add-on is stopping too.")
     except subprocess.CalledProcessError as e:
-        sys.exit(f"[garmin] Tailscale command failed: {' '.join(map(str, e.cmd[2:]))}")
+        stop(f"Command failed: {' '.join(map(str, e.cmd))}")
     finally:
         for child in reversed(children):
             child.terminate()

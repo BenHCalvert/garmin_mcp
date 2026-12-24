@@ -333,7 +333,7 @@ def test_credentials_not_in_output_or_logs(monkeypatch, tmp_path, caplog):
     monkeypatch.setenv("GARMIN_EMAIL", "someone@example.com")
     monkeypatch.setenv("GARMIN_PASSWORD", secret_pw)
     monkeypatch.setattr(server, "TOKEN_STORE", tmp_path)
-    monkeypatch.setattr(server, "_client", None)
+    monkeypatch.setattr(server, "_clients", {})
 
     fake_cls = MagicMock()
     fake_cls.return_value.login.side_effect = GarminConnectAuthenticationError("401 Unauthorized")
