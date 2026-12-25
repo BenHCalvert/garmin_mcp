@@ -27,11 +27,14 @@ APP = Path(__file__).resolve().parent
 SOCKET = RUN / "tailscaled.sock"
 PORT = os.getenv("MCP_PORT", "8000")
 HOSTNAME = "garmin-mcp"
+CERT_TRIES, CERT_TIMEOUT, CERT_PAUSE = 3, 300, 60
 HOME_ASSISTANT_DNS = "172.30.32.3"
 PRIVATE_NETWORKS = {
     "-4": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "224.0.0.0/4"],
     "-6": ["::/0"],
 }
+# Everything the gateway is blocked for: TCP, UDP and ping for everyone, and any protocol for non-root users.
+GATEWAY_BLOCKS = [["ipproto", "tcp"], ["ipproto", "udp"], ["ipproto", "icmp"], ["uidrange", "1-4294967294"]]
 
 
 def log(message: str) -> None:
@@ -71,9 +74,17 @@ def ip(*args: str, check: bool = True) -> subprocess.CompletedProcess:
 def fence_network() -> None:
     """Block this container from reaching anything private: the Pi, Home Assistant, cameras, the router.
 
-    Only the internet and Home Assistant's DNS server stay reachable. The default
-    route keeps working because its gateway was resolved before the block went in.
+    Only the internet and Home Assistant's DNS server stay reachable.
+
+    The gateway (the Pi) is blocked by rules instead of an unreachable route. With a route,
+    Linux also ignores the Pi's ARP requests ("who has this address?") when rp_filter is on,
+    as it is on Home Assistant OS, and the add-on drops offline whenever the Pi asks.
     """
+    gateway = next((r["gateway"] for r in json.loads(ip("-4", "-j", "route", "show", "default").stdout)), None)
+    if gateway:
+        # Rules first, so there's no moment when the gateway is reachable. ARP matches neither kind.
+        for match in GATEWAY_BLOCKS:
+            ip("-4", "rule", "add", "pref", "10", "to", f"{gateway}/32", *match, "unreachable")
     for family, private in PRIVATE_NETWORKS.items():
         routes = json.loads(ip(family, "-j", "route", "show").stdout or "[]")
         if family == "-6" and not routes:
@@ -85,6 +96,9 @@ def fence_network() -> None:
             if family == "-4" and dns in network:
                 device = next(r["dev"] for r in routes if r["dst"] == str(network))
                 ip("-4", "route", "replace", f"{dns}/32", "dev", device)
+            if family == "-4" and gateway and ipaddress.ip_address(gateway) in network:
+                device = next(r["dev"] for r in routes if r["dst"] == str(network))
+                ip("-4", "route", "replace", f"{gateway}/32", "dev", device)
             # Two halves are more specific than the connected route, so they win.
             if network.num_addresses > 1:
                 private = private + [str(half) for half in network.subnets()]
@@ -93,10 +107,12 @@ def fence_network() -> None:
         for network in private:
             ip(family, "route", "replace", "unreachable", network, "metric", "1")
 
-    gateway = next((r["gateway"] for r in json.loads(ip("-4", "-j", "route", "show", "default").stdout)), None)
     for target in filter(None, (gateway, "192.168.0.1", "192.168.1.1", "10.0.0.1", "172.30.32.1", "172.30.32.2")):
-        if ip("route", "get", target, check=False).returncode == 0:
-            stop(f"Couldn't block access to {target}, so I'm not starting.")
+        for match in GATEWAY_BLOCKS:
+            # `ip route get` takes one user, not a range.
+            flow = ["uid", match[1].split("-")[0]] if match[0] == "uidrange" else match
+            if ip("route", "get", target, *flow, check=False).returncode == 0:
+                stop(f"Couldn't block access to {target}, so I'm not starting.")
     for target in ("2606:4700:4700::1111", "fd0c:ac1e:2100::1", "fe80::1"):
         if ip("-6", "route", "get", target, check=False).returncode == 0:
             stop("Couldn't block IPv6, so I'm not starting.")
@@ -201,6 +217,31 @@ def wait_for_socket(daemon: subprocess.Popen) -> None:
     stop("Tailscale didn't start.")
 
 
+def get_certificate(host: str, env: dict[str, str]) -> bool:
+    """Get the HTTPS certificate before anyone connects.
+
+    A visitor's connection only waits a minute, and Tailscale before 1.108 drops a
+    half-finished request when that visitor gives up, so a slow first one never finishes.
+    This request has longer. Tailscale keeps the private key; only the public part is printed.
+    """
+    log("Getting the HTTPS certificate. The first one can take a few minutes.")
+    # Few tries, spaced out: Let's Encrypt locks a name out after 5 failures in an hour.
+    for attempt in range(1, CERT_TRIES + 1):
+        try:
+            result = subprocess.run(tailscale("cert", "--cert-file=-", host), env=env, timeout=CERT_TIMEOUT,
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            if result.returncode == 0:
+                return True
+            lines = result.stderr.strip().splitlines()
+            reason = lines[-1] if lines else "no details"
+        except subprocess.TimeoutExpired:
+            reason = "timed out"
+        log(f"Certificate try {attempt} of {CERT_TRIES} failed: {reason}")
+        if attempt < CERT_TRIES:
+            time.sleep(CERT_PAUSE)
+    return False
+
+
 def main() -> None:
     os.umask(0o077)
     options_file = DATA / "options.json"
@@ -261,7 +302,11 @@ def main() -> None:
 
         log("Opening the address for Claude. If Tailscale asks you to turn on Funnel, open its link below.")
         subprocess.run(tailscale("funnel", "--bg", "--yes", f"http://127.0.0.1:{PORT}"), env=tail_env, check=True)
-        log(f"Ready. Add this URL to Claude: {public_url}/mcp")
+        if get_certificate(public_url.removeprefix("https://"), tail_env):
+            log(f"Ready. Add this URL to Claude: {public_url}/mcp")
+        else:
+            # Keep running: stopping would make Watchdog restart it and use up more tries.
+            log("Not ready: no HTTPS certificate, so Claude can't connect. Wait an hour, then restart the add-on.")
 
         while all(child.poll() is None for child in children):
             time.sleep(2)
